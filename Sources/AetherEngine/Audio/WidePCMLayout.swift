@@ -3,8 +3,8 @@ import AetherLibavcodec
 import AetherLibavutil
 
 /// A linear PCM source wider than 7.1 whose speakers are named (7.1.4, 9.1.6 and the like). The bridge
-/// carries it at its full width, as 24-bit PCM in its own layout, instead of playing it
-/// as stereo.
+/// (as 24-bit PCM) and the software decode (as float) carry it at its full width in its own speakers,
+/// instead of playing it as stereo.
 ///
 /// Such a track is what a server writes when it renders TrueHD Atmos or DTS:X to a speaker bed itself and
 /// serves the bed in place of the object track. It needs none of the object-audio traits: the engine only
@@ -71,6 +71,15 @@ enum WidePCMLayout {
 
     static func carries(codecID: AVCodecID, layout: UnsafePointer<AVChannelLayout>) -> Bool {
         verdict(codecID: codecID, layout: layout) == .carried
+    }
+
+    /// Whether a PCM decode of this track keeps more than 8 channels: carried, and no `AudioShaping`
+    /// cap or binaural render takes it to 8 or fewer.
+    static func decodesWide(_ codecpar: UnsafeMutablePointer<AVCodecParameters>, shaping: AudioShaping) -> Bool {
+        let count = codecpar.pointee.ch_layout.nb_channels
+        guard carries(codecID: codecpar.pointee.codec_id, layout: &codecpar.pointee.ch_layout) else { return false }
+        let shaped = shaping.isActive(forSourceChannels: count) ? shaping.outputChannels(forSource: count) : count
+        return shaped > 8
     }
 
     /// The bed a carried layout is exactly, speaker for speaker, if it is one: its PCM then leaves in

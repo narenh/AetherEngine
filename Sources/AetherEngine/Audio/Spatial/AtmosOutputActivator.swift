@@ -240,8 +240,8 @@ extension AetherEngine {
     /// engine's would compete with it for Now Playing and the audio session for no gain. Follows the
     /// engine's `AVPlayer` while it plays a rendered bed (TrueHD Atmos or DTS:X, APAC or PCM), or else a
     /// software host whose renderer receives a rendered bed or compressed E-AC-3 JOC. A wide PCM source
-    /// (`WidePCMLayout`) on the AVPlayer route is a bed with heights too and runs it; any other PCM decode
-    /// of a source has no heights to bring across and never runs it.
+    /// (`WidePCMLayout`) is a bed with heights too and runs it on either path; any other PCM decode of a
+    /// source has no heights to bring across and never runs it.
     func followAtmosOutput() {
         #if os(tvOS)
         if let player = currentAVPlayer {

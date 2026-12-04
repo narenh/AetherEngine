@@ -412,4 +412,106 @@ struct WidePCMSourceTests {
                                       layout: &out, sourceHasCentre: true, outputFormat: AV_SAMPLE_FMT_S32)
         #expect(graph != nil)
     }
+
+    // MARK: - The software decode (sample-buffer renderer route)
+
+    /// Decodes `name` through `AudioDecoder` and hands over its sample buffers.
+    private func decode(_ name: String, shaping: AudioShaping = AudioShaping(), unnamed: Bool = false,
+                        _ body: ([CMSampleBuffer]) throws -> Void) throws {
+        let format = try #require(avformat_alloc_context())
+        defer { var f: UnsafeMutablePointer<AVFormatContext>? = format; avformat_free_context(f); f = nil }
+        let stream = try #require(avformat_new_stream(format, nil))
+        let cp = try Self.codecpar(name, unnamed: unnamed)
+        defer { Self.free(cp) }
+        try #require(avcodec_parameters_copy(stream.pointee.codecpar, cp) >= 0)
+        stream.pointee.time_base = AVRational(num: 1, den: 48_000)
+        let decoder = AudioDecoder()
+        decoder.shaping = shaping
+        try decoder.open(stream: stream)
+        defer { decoder.close() }
+        let source = try Self.packets(channels: Int(cp.pointee.ch_layout.nb_channels))
+        defer { Self.freePackets(source) }
+        var buffers: [CMSampleBuffer] = []
+        for p in source { buffers.append(contentsOf: decoder.decode(packet: p)) }
+        buffers.append(contentsOf: decoder.drain())
+        try body(buffers)
+    }
+
+    @Test("the software decode labels the bed and keeps every channel on its speaker", arguments: ["7.1.4", shuffled916])
+    func softwareDecode(name: String) throws {
+        var source = try Self.layout(name)
+        defer { av_channel_layout_uninit(&source) }
+        let sourceChannels = Self.channels(&source)
+        let count = sourceChannels.count
+        let bed = try #require(WidePCMLayout.matchingBed(&source))
+        let sourceIndex = bed.speakers.map { s in sourceChannels.firstIndex(of: s.avChannel)! }
+        try decode(name) { buffers in
+            try #require(!buffers.isEmpty)
+            var frame = 0
+            var mismatches = 0
+            for buffer in buffers {
+                let fd = try #require(CMSampleBufferGetFormatDescription(buffer))
+                let asbd = try #require(CMAudioFormatDescriptionGetStreamBasicDescription(fd)).pointee
+                #expect(Int(asbd.mChannelsPerFrame) == count)
+                var size = 0
+                let layout = try #require(CMAudioFormatDescriptionGetChannelLayout(fd, sizeOut: &size))
+                #expect(layout.pointee.mChannelLayoutTag == bed.channelLayoutTag)
+                let block = try #require(CMSampleBufferGetDataBuffer(buffer))
+                var length = 0
+                var pointer: UnsafeMutablePointer<CChar>?
+                try #require(CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil,
+                                                         totalLengthOut: &length, dataPointerOut: &pointer) == noErr)
+                let floats = UnsafeRawPointer(try #require(pointer)).assumingMemoryBound(to: Float.self)
+                let n = length / (count * 4)
+                for f in 0..<n {
+                    for slot in 0..<count {
+                        let expected = Float(Self.sample(channel: sourceIndex[slot], frame: frame + f)) / 8_388_608
+                        if abs(floats[f * count + slot] - expected) > 1e-6 { mismatches += 1 }
+                    }
+                }
+                frame += n
+            }
+            #expect(frame == Self.frames)
+            #expect(mismatches == 0)
+        }
+    }
+
+    @Test("the software decode labels FFmpeg's 9.1.6 channel by channel")
+    func softwareDecodeFFmpeg916() throws {
+        try decode("9.1.6") { buffers in
+            let fd = try #require(buffers.first.flatMap(CMSampleBufferGetFormatDescription))
+            #expect(CMAudioFormatDescriptionGetStreamBasicDescription(fd)?.pointee.mChannelsPerFrame == 16)
+            var size = 0
+            let layout = try #require(CMAudioFormatDescriptionGetChannelLayout(fd, sizeOut: &size))
+            #expect(layout.pointee.mChannelLayoutTag == kAudioChannelLayoutTag_UseChannelDescriptions)
+            #expect(layout.pointee.mNumberChannelDescriptions == 16)
+        }
+    }
+
+    @Test("the software decode of a capped or refused wide source stays within 8 channels")
+    func softwareDecodeCappedOrRefused() throws {
+        try decode("7.1.4", shaping: AudioShaping(maxChannels: 6)) { buffers in
+            let fd = try #require(buffers.first.flatMap(CMSampleBufferGetFormatDescription))
+            #expect(CMAudioFormatDescriptionGetStreamBasicDescription(fd)?.pointee.mChannelsPerFrame == 6)
+        }
+        try decode("7.1.4", unnamed: true) { buffers in
+            let fd = try #require(buffers.first.flatMap(CMSampleBufferGetFormatDescription))
+            #expect(CMAudioFormatDescriptionGetStreamBasicDescription(fd)?.pointee.mChannelsPerFrame == 2)
+        }
+    }
+
+    @Test("the software host's PCM decode of a wide source takes the tvOS Atmos activator")
+    func softwareActivator() throws {
+        let cp = try Self.codecpar("7.1.4")
+        defer { Self.free(cp) }
+        #expect(WidePCMLayout.decodesWide(cp, shaping: AudioShaping()))
+        #expect(!WidePCMLayout.decodesWide(cp, shaping: AudioShaping(maxChannels: 8)))
+        #expect(!WidePCMLayout.decodesWide(cp, shaping: AudioShaping(binaural: true)))
+        #expect(SoftwareAtmosRoute.pcm.takesAtmosOutputActivator(decodesWidePCM: true))
+        #expect(!SoftwareAtmosRoute.pcm.takesAtmosOutputActivator(decodesWidePCM: false))
+        #expect(!SoftwareAtmosRoute.binauralBed(.l714).takesAtmosOutputActivator(decodesWidePCM: true))
+        let stereo = try Self.codecpar("7.1")
+        defer { Self.free(stereo) }
+        #expect(!WidePCMLayout.decodesWide(stereo, shaping: AudioShaping()))
+    }
 }
