@@ -61,10 +61,8 @@ final class AudioBridge: @unchecked Sendable {
     /// needed a sink that takes multichannel PCM, and E-AC-3 would trade lossless for a sink this track
     /// never asked for.
     ///
-    /// A linear PCM source wider than 7.1 with named speakers (`WidePCMLayout`) is PCM in either mode
-    /// too, when nothing shapes it below 9 channels: FLAC stops at 8 and E-AC-3 at 6, so either would
-    /// fold away the heights the track exists to carry, and such a track only comes from a server
-    /// that rendered it for a sink taking multichannel PCM.
+    /// A 7.1.4 or 9.1.6 PCM bed (`WidePCMLayout`, `.lossless` only) is PCM too, when nothing shapes it
+    /// below 9 channels: FLAC stops at 8, so it would fold away the heights the track exists to carry.
     static func bridgeEncoder(for mode: Mode, sourceChannels: Int32, flacCarriesLayout: Bool = true,
                               sourceIsFLAC: Bool = false, widePCM: Bool = false) -> AVCodecID {
         if widePCM && sourceChannels > 8 { return pcmOutputCodecID }
@@ -371,8 +369,8 @@ final class AudioBridge: @unchecked Sendable {
         let decoderChannels = dec.pointee.ch_layout.nb_channels
         // A linear PCM track above 8 channels keeps its width when its speakers are named (`WidePCMLayout`).
         let wideVerdict = containerChannels > 0
-            ? WidePCMLayout.verdict(codecID: srcCodecID, layout: &srcCodecpar.pointee.ch_layout)
-            : WidePCMLayout.verdict(codecID: srcCodecID, layout: &dec.pointee.ch_layout)
+            ? WidePCMLayout.verdict(codecID: srcCodecID, layout: &srcCodecpar.pointee.ch_layout, mode: mode)
+            : WidePCMLayout.verdict(codecID: srcCodecID, layout: &dec.pointee.ch_layout, mode: mode)
         let carriedBed: SpatialSpeakerLayout?
         if case .carried(let bed) = wideVerdict { carriedBed = bed } else { carriedBed = nil }
         let carriesWide = carriedBed != nil

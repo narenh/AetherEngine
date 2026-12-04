@@ -335,6 +335,10 @@ final class SoftwarePlaybackHost {
     /// Atmos routes, and the decoder carries it. Set before the decoder opens.
     var audioShaping = AudioShaping()
 
+    /// From `LoadOptions.audioBridgeMode`: the PCM decode keeps a 7.1.4 or 9.1.6 PCM bed at full width
+    /// only under `.lossless` (`WidePCMLayout`). Set before the decoder opens.
+    var audioBridgeMode: AudioBridgeMode = .surroundCompat
+
     /// AE#923: whether the producer this host built carries `audioShaping`.
     private(set) var audioShapingApplied = false
     private var audioOutput: AudioOutput?
@@ -609,7 +613,7 @@ final class SoftwarePlaybackHost {
         audioTimeBaseSeconds = timeBaseSeconds
         audioRoute = made.route
         audioRouteTakesAtmosActivator = made.route.takesAtmosOutputActivator(
-            decodesWidePCM: WidePCMLayout.decodesWide(stream.pointee.codecpar, shaping: audioShaping))
+            decodesWidePCM: WidePCMLayout.decodesWide(stream.pointee.codecpar, shaping: audioShaping, mode: audioBridgeMode))
         audioShapingApplied = audioShaping.isActive(forSourceChannels: stream.pointee.codecpar.pointee.ch_layout.nb_channels)
             && made.route.carriesShaping
         selection.replace(streamIndex: index, decoder: made.producer, timeBaseSeconds: timeBaseSeconds)
@@ -1789,7 +1793,7 @@ final class SoftwarePlaybackHost {
                     && made.route.carriesShaping
                 self.audioRoute = made.route
                 self.audioRouteTakesAtmosActivator = made.route.takesAtmosOutputActivator(
-                    decodesWidePCM: WidePCMLayout.decodesWide(acp, shaping: audioShaping))
+                    decodesWidePCM: WidePCMLayout.decodesWide(acp, shaping: audioShaping, mode: audioBridgeMode))
                 self.audioStreamIndex = resolvedAudioIdx
                 let atb = aStream.pointee.time_base
                 self.audioTimeBaseSeconds = atb.den > 0 ? Double(atb.num) / Double(atb.den) : 0

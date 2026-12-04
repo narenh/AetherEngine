@@ -25,6 +25,9 @@ final class AudioDecoder: @unchecked Sendable {
     /// Source stream time base for PTS conversion.
     private var timeBase: AVRational = AVRational(num: 1, den: 90000)
     private var codecID: AVCodecID = AV_CODEC_ID_NONE
+    /// The load's bridge mode: a 7.1.4 or 9.1.6 PCM bed keeps its width only under `.lossless`
+    /// (`WidePCMLayout`). Set before `open`.
+    var bridgeMode: AudioBridgeMode = .surroundCompat
     /// The Atmos bed an output above 8 channels is (`WidePCMLayout`); nil at 8 or fewer, which keep
     /// `audioChannelLayoutTag(for:)`.
     private var wideBed: SpatialSpeakerLayout?
@@ -120,11 +123,11 @@ final class AudioDecoder: @unchecked Sendable {
         sampleRate = codecpar.pointee.sample_rate
         codecID = codecpar.pointee.codec_id
         channels = codecpar.pointee.ch_layout.nb_channels
-        if case .refused(let reason) = WidePCMLayout.verdict(codecID: codecID, layout: &codecpar.pointee.ch_layout) {
+        if case .refused(let reason) = WidePCMLayout.verdict(codecID: codecID, layout: &codecpar.pointee.ch_layout, mode: bridgeMode) {
             EngineLog.emit("[AudioDecoder] \(channels)-channel source cannot keep its width: \(reason). It plays as stereo.",
                            category: .swPlayback)
         }
-        if channels <= 0 || (channels > 8 && !WidePCMLayout.carries(codecID: codecID, layout: &codecpar.pointee.ch_layout)) {
+        if channels <= 0 || (channels > 8 && !WidePCMLayout.carries(codecID: codecID, layout: &codecpar.pointee.ch_layout, mode: bridgeMode)) {
             channels = 2
         }
 
@@ -212,7 +215,7 @@ final class AudioDecoder: @unchecked Sendable {
     private func resolvedOutput(for frame: UnsafeMutablePointer<AVFrame>) -> (rate: Int32, channels: Int32) {
         let rate = frame.pointee.sample_rate > 0 ? frame.pointee.sample_rate : sampleRate
         let frameChannels = frame.pointee.ch_layout.nb_channels
-        let wide = frameChannels > 8 && WidePCMLayout.carries(codecID: codecID, layout: &frame.pointee.ch_layout)
+        let wide = frameChannels > 8 && WidePCMLayout.carries(codecID: codecID, layout: &frame.pointee.ch_layout, mode: bridgeMode)
         var width = frameChannels > 0 && (frameChannels <= 8 || wide) ? frameChannels : min(channels, 8)
         if shaping.isActive(forSourceChannels: width) { width = shaping.outputChannels(forSource: width) }
         return (rate, width)
@@ -421,7 +424,7 @@ final class AudioDecoder: @unchecked Sendable {
     /// there, and it leaves in its bed's order. Records that bed for the format description.
     private func makeOutputLayout(_ width: Int32, frame: UnsafeMutablePointer<AVFrame>, into layout: inout AVChannelLayout) {
         if width > 8, frame.pointee.ch_layout.nb_channels == width,
-           let bed = WidePCMLayout.bed(codecID: codecID, layout: &frame.pointee.ch_layout) {
+           let bed = WidePCMLayout.bed(codecID: codecID, layout: &frame.pointee.ch_layout, mode: bridgeMode) {
             wideBed = bed
             WidePCMLayout.outputLayout(for: bed, into: &layout)
         } else {

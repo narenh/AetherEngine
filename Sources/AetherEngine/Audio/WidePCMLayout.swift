@@ -15,6 +15,10 @@ import AetherLibavutil
 /// | codec | linear PCM: `pcm_s16le/be`, `pcm_s24le/be`, `pcm_s32le/be`, `pcm_f32le/be`, `pcm_f64le/be` |
 /// | speakers | exactly those of `SpatialSpeakerLayout.l714` or `.l916` (9.1.6 with wides), in any order |
 ///
+/// Only with `AudioBridgeMode.lossless`, the mode whose sink takes multichannel PCM. Under
+/// `.surroundCompat` (a soundbar or basic AVR) such a track plays as stereo, as before, with the reason in
+/// the log; on the AVPlayer route and on the software host alike.
+///
 /// Anything else above 8 channels plays as stereo, as before, with the reason in the log. Two refusals
 /// are common. An unspecified order: Matroska stores only a channel count for PCM, so a 12-channel `A_PCM`
 /// track arrives without speaker names (MP4 or MOV with a `chnl` box carries them). And FFmpeg's own
@@ -44,7 +48,14 @@ enum WidePCMLayout {
         case refused(String)
     }
 
-    static func verdict(codecID: AVCodecID, layout: UnsafePointer<AVChannelLayout>) -> Verdict {
+    /// The one rule every path asks: the layout and codec, then the bridge mode.
+    static func verdict(codecID: AVCodecID, layout: UnsafePointer<AVChannelLayout>, mode: AudioBridgeMode) -> Verdict {
+        let verdict = layoutVerdict(codecID: codecID, layout: layout)
+        guard case .carried(let bed) = verdict, mode != .lossless else { return verdict }
+        return .refused("a \(bed.rawValue) PCM bed keeps its width only with audioBridgeMode lossless (this load is \(mode.rawValue))")
+    }
+
+    private static func layoutVerdict(codecID: AVCodecID, layout: UnsafePointer<AVChannelLayout>) -> Verdict {
         let count = layout.pointee.nb_channels
         guard count > 8 else { return .notWide }
         let name = avcodec_get_name(codecID).map { String(cString: $0) } ?? "codec \(codecID.rawValue)"
@@ -62,20 +73,21 @@ enum WidePCMLayout {
     }
 
     /// The bed a carried track plays as; nil for any other.
-    static func bed(codecID: AVCodecID, layout: UnsafePointer<AVChannelLayout>) -> SpatialSpeakerLayout? {
-        if case .carried(let bed) = verdict(codecID: codecID, layout: layout) { return bed }
+    static func bed(codecID: AVCodecID, layout: UnsafePointer<AVChannelLayout>, mode: AudioBridgeMode) -> SpatialSpeakerLayout? {
+        if case .carried(let bed) = verdict(codecID: codecID, layout: layout, mode: mode) { return bed }
         return nil
     }
 
-    static func carries(codecID: AVCodecID, layout: UnsafePointer<AVChannelLayout>) -> Bool {
-        bed(codecID: codecID, layout: layout) != nil
+    static func carries(codecID: AVCodecID, layout: UnsafePointer<AVChannelLayout>, mode: AudioBridgeMode) -> Bool {
+        bed(codecID: codecID, layout: layout, mode: mode) != nil
     }
 
     /// Whether a PCM decode of this track keeps more than 8 channels: carried, and no `AudioShaping`
     /// cap or binaural render takes it to 8 or fewer.
-    static func decodesWide(_ codecpar: UnsafeMutablePointer<AVCodecParameters>, shaping: AudioShaping) -> Bool {
+    static func decodesWide(_ codecpar: UnsafeMutablePointer<AVCodecParameters>, shaping: AudioShaping,
+                            mode: AudioBridgeMode) -> Bool {
         let count = codecpar.pointee.ch_layout.nb_channels
-        guard carries(codecID: codecpar.pointee.codec_id, layout: &codecpar.pointee.ch_layout) else { return false }
+        guard carries(codecID: codecpar.pointee.codec_id, layout: &codecpar.pointee.ch_layout, mode: mode) else { return false }
         let shaped = shaping.isActive(forSourceChannels: count) ? shaping.outputChannels(forSource: count) : count
         return shaped > 8
     }

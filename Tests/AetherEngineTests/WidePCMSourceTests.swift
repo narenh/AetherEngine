@@ -119,7 +119,7 @@ struct WidePCMSourceTests {
         var layout = try Self.layout(name)
         defer { av_channel_layout_uninit(&layout) }
         for codec in WidePCMLayout.linearPCMCodecs {
-            #expect(WidePCMLayout.verdict(codecID: codec, layout: &layout) == .carried(bed), "\(name)")
+            #expect(WidePCMLayout.verdict(codecID: codec, layout: &layout, mode: .lossless) == .carried(bed), "\(name)")
         }
     }
 
@@ -131,7 +131,7 @@ struct WidePCMSourceTests {
     func refusedLayouts(name: String) throws {
         var layout = try Self.layout(name)
         defer { av_channel_layout_uninit(&layout) }
-        if case .refused = WidePCMLayout.verdict(codecID: AV_CODEC_ID_PCM_S24LE, layout: &layout) {} else {
+        if case .refused = WidePCMLayout.verdict(codecID: AV_CODEC_ID_PCM_S24LE, layout: &layout, mode: .lossless) {} else {
             Issue.record("\(name) was not refused")
         }
     }
@@ -140,7 +140,7 @@ struct WidePCMSourceTests {
     func notWide(name: String) throws {
         var layout = try Self.layout(name)
         defer { av_channel_layout_uninit(&layout) }
-        #expect(WidePCMLayout.verdict(codecID: AV_CODEC_ID_PCM_S24LE, layout: &layout) == .notWide)
+        #expect(WidePCMLayout.verdict(codecID: AV_CODEC_ID_PCM_S24LE, layout: &layout, mode: .lossless) == .notWide)
     }
 
     @Test("an unnamed order, a repeated speaker or a codec that is not PCM is refused")
@@ -148,7 +148,7 @@ struct WidePCMSourceTests {
         var unspec = AVChannelLayout()
         unspec.order = AV_CHANNEL_ORDER_UNSPEC
         unspec.nb_channels = 12
-        if case .refused(let why) = WidePCMLayout.verdict(codecID: AV_CODEC_ID_PCM_S24LE, layout: &unspec) {
+        if case .refused(let why) = WidePCMLayout.verdict(codecID: AV_CODEC_ID_PCM_S24LE, layout: &unspec, mode: .lossless) {
             #expect(why.contains("Matroska"))
         } else {
             Issue.record("an unspecified 12-channel order was not refused")
@@ -165,7 +165,7 @@ struct WidePCMSourceTests {
                                AV_CHAN_TOP_FRONT_LEFT, AV_CHAN_TOP_FRONT_RIGHT, AV_CHAN_TOP_BACK_LEFT,
                                AV_CHAN_TOP_BACK_LEFT].enumerated() { layout.u.map[i].id = c }
             }
-            if case .refused = WidePCMLayout.verdict(codecID: AV_CODEC_ID_PCM_S24LE, layout: &layout) {} else {
+            if case .refused = WidePCMLayout.verdict(codecID: AV_CODEC_ID_PCM_S24LE, layout: &layout, mode: .lossless) {} else {
                 Issue.record("\(name) was not refused")
             }
         }
@@ -173,7 +173,7 @@ struct WidePCMSourceTests {
         var bed = try Self.layout("7.1.4")
         defer { av_channel_layout_uninit(&bed) }
         for codec in [AV_CODEC_ID_FLAC, AV_CODEC_ID_AAC, AV_CODEC_ID_OPUS, AV_CODEC_ID_PCM_ALAW, AV_CODEC_ID_PCM_BLURAY] {
-            if case .refused = WidePCMLayout.verdict(codecID: codec, layout: &bed) {} else {
+            if case .refused = WidePCMLayout.verdict(codecID: codec, layout: &bed, mode: .lossless) {} else {
                 Issue.record("codec \(codec.rawValue) was not refused")
             }
         }
@@ -192,15 +192,46 @@ struct WidePCMSourceTests {
         }
     }
 
+    // MARK: - Bridge mode
+
+    @Test("only lossless carries a bed: under surroundCompat it is refused, with the mode as the reason")
+    func surroundCompatRefuses() throws {
+        for name in ["7.1.4", Self.shuffled916] {
+            var layout = try Self.layout(name)
+            defer { av_channel_layout_uninit(&layout) }
+            if case .refused(let why) = WidePCMLayout.verdict(codecID: AV_CODEC_ID_PCM_S24LE, layout: &layout,
+                                                              mode: .surroundCompat) {
+                #expect(why.contains("lossless") && why.contains("surroundCompat"), "\(why)")
+            } else {
+                Issue.record("\(name) was carried under surroundCompat")
+            }
+            let cp = try Self.codecpar(name)
+            defer { Self.free(cp) }
+            #expect(!WidePCMLayout.decodesWide(cp, shaping: AudioShaping(), mode: .surroundCompat))
+        }
+    }
+
+    @Test("under surroundCompat a 7.1.4 or 9.1.6 bed plays as stereo, as on main, on both paths", arguments: [
+        "7.1.4", shuffled916,
+    ])
+    func surroundCompatPlaysStereo(name: String) throws {
+        try bridge(name, mode: .surroundCompat) { bridge, packets in
+            #expect(bridge.outputCodecID == AV_CODEC_ID_FLAC)
+            #expect(bridge.encoderCodecpar?.pointee.ch_layout.nb_channels == 2)
+            #expect(!packets.isEmpty)
+        }
+        try decode(name, mode: .surroundCompat) { buffers in
+            let fd = try #require(buffers.first.flatMap(CMSampleBufferGetFormatDescription))
+            #expect(CMAudioFormatDescriptionGetStreamBasicDescription(fd)?.pointee.mChannelsPerFrame == 2)
+        }
+    }
+
     // MARK: - Encoder choice
 
-    @Test("a wide PCM source is PCM in either mode, up to 16 channels; shaped to 8 or fewer it is not")
+    @Test("a carried bed is PCM up to 16 channels; shaped to 8 or fewer it is not")
     func encoderChoice() {
-        for mode in AudioBridgeMode.allCases {
-            #expect(AudioBridge.bridgeEncoder(for: mode, sourceChannels: 12, widePCM: true) == AudioBridge.pcmOutputCodecID)
-            #expect(AudioBridge.bridgeEncoder(for: mode, sourceChannels: 16, widePCM: true) == AudioBridge.pcmOutputCodecID)
-        }
-        #expect(AudioBridge.bridgeEncoder(for: .surroundCompat, sourceChannels: 6, widePCM: true) == AV_CODEC_ID_EAC3)
+        #expect(AudioBridge.bridgeEncoder(for: .lossless, sourceChannels: 12, widePCM: true) == AudioBridge.pcmOutputCodecID)
+        #expect(AudioBridge.bridgeEncoder(for: .lossless, sourceChannels: 16, widePCM: true) == AudioBridge.pcmOutputCodecID)
         #expect(AudioBridge.bridgeEncoder(for: .lossless, sourceChannels: 8, widePCM: true) == AV_CODEC_ID_FLAC)
         #expect(AudioBridge.maxEncodedChannels(for: AudioBridge.pcmOutputCodecID) == WidePCMLayout.maxChannels)
         #expect(AudioBridge.maxEncodedChannels(for: AV_CODEC_ID_FLAC) == 8)
@@ -210,14 +241,14 @@ struct WidePCMSourceTests {
     // MARK: - The bridge (AVPlayer route)
 
     @Test("the bridge delivers every channel bit-exact on its own speaker", arguments: [
-        ("7.1.4", AudioBridgeMode.lossless), ("7.1.4", .surroundCompat), (shuffled916, .lossless), (shuffled916, .surroundCompat),
+        "7.1.4", shuffled916,
     ])
-    func bridgeKeepsEveryChannel(name: String, mode: AudioBridgeMode) throws {
+    func bridgeKeepsEveryChannel(name: String) throws {
         var source = try Self.layout(name)
         defer { av_channel_layout_uninit(&source) }
         let sourceChannels = Self.channels(&source)
         let count = sourceChannels.count
-        try bridge(name, mode: mode) { bridge, packets in
+        try bridge(name) { bridge, packets in
             #expect(bridge.outputCodecID == AudioBridge.pcmOutputCodecID)
             let cp = try #require(bridge.encoderCodecpar)
             #expect(Int(cp.pointee.ch_layout.nb_channels) == count)
@@ -352,8 +383,8 @@ struct WidePCMSourceTests {
             #expect(bridge.outputCodecID == AV_CODEC_ID_FLAC)
             #expect(bridge.encoderCodecpar?.pointee.ch_layout.nb_channels == 8)
         }
-        try bridge("7.1.4", mode: .surroundCompat, shaping: AudioShaping(maxChannels: 6)) { bridge, _ in
-            #expect(bridge.outputCodecID == AV_CODEC_ID_EAC3)
+        try bridge("7.1.4", shaping: AudioShaping(maxChannels: 6)) { bridge, _ in
+            #expect(bridge.outputCodecID == AV_CODEC_ID_FLAC)
             #expect(bridge.encoderCodecpar?.pointee.ch_layout.nb_channels == 6)
         }
         try bridge(Self.shuffled916, shaping: AudioShaping(binaural: true)) { bridge, _ in
@@ -406,7 +437,8 @@ struct WidePCMSourceTests {
     // MARK: - The software decode (sample-buffer renderer route)
 
     /// Decodes `name` through `AudioDecoder` and hands over its sample buffers.
-    private func decode(_ name: String, shaping: AudioShaping = AudioShaping(), unnamed: Bool = false,
+    private func decode(_ name: String, mode: AudioBridgeMode = .lossless, shaping: AudioShaping = AudioShaping(),
+                        unnamed: Bool = false,
                         _ body: ([CMSampleBuffer]) throws -> Void) throws {
         let format = try #require(avformat_alloc_context())
         defer { var f: UnsafeMutablePointer<AVFormatContext>? = format; avformat_free_context(f); f = nil }
@@ -417,6 +449,7 @@ struct WidePCMSourceTests {
         stream.pointee.time_base = AVRational(num: 1, den: 48_000)
         let decoder = AudioDecoder()
         decoder.shaping = shaping
+        decoder.bridgeMode = mode
         try decoder.open(stream: stream)
         defer { decoder.close() }
         let source = try Self.packets(channels: Int(cp.pointee.ch_layout.nb_channels))
@@ -490,14 +523,14 @@ struct WidePCMSourceTests {
     func softwareActivator() throws {
         let cp = try Self.codecpar("7.1.4")
         defer { Self.free(cp) }
-        #expect(WidePCMLayout.decodesWide(cp, shaping: AudioShaping()))
-        #expect(!WidePCMLayout.decodesWide(cp, shaping: AudioShaping(maxChannels: 8)))
-        #expect(!WidePCMLayout.decodesWide(cp, shaping: AudioShaping(binaural: true)))
+        #expect(WidePCMLayout.decodesWide(cp, shaping: AudioShaping(), mode: .lossless))
+        #expect(!WidePCMLayout.decodesWide(cp, shaping: AudioShaping(maxChannels: 8), mode: .lossless))
+        #expect(!WidePCMLayout.decodesWide(cp, shaping: AudioShaping(binaural: true), mode: .lossless))
         #expect(SoftwareAtmosRoute.pcm.takesAtmosOutputActivator(decodesWidePCM: true))
         #expect(!SoftwareAtmosRoute.pcm.takesAtmosOutputActivator(decodesWidePCM: false))
         #expect(!SoftwareAtmosRoute.binauralBed(.l714).takesAtmosOutputActivator(decodesWidePCM: true))
         let stereo = try Self.codecpar("7.1")
         defer { Self.free(stereo) }
-        #expect(!WidePCMLayout.decodesWide(stereo, shaping: AudioShaping()))
+        #expect(!WidePCMLayout.decodesWide(stereo, shaping: AudioShaping(), mode: .lossless))
     }
 }

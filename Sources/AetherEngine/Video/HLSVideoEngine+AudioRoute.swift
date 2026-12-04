@@ -356,7 +356,8 @@ extension HLSVideoEngine {
                 flacCarriesLayout: shapes || FLACChannelLabels.carries(&audioStream.pointee.codecpar.pointee.ch_layout),
                 sourceIsFLAC: audioStream.pointee.codecpar.pointee.codec_id == AV_CODEC_ID_FLAC,
                 widePCM: WidePCMLayout.carries(codecID: audioStream.pointee.codecpar.pointee.codec_id,
-                                               layout: &audioStream.pointee.codecpar.pointee.ch_layout))
+                                               layout: &audioStream.pointee.codecpar.pointee.ch_layout,
+                                               mode: audioBridgeMode))
             let cascade = Self.bridgeEncoderCascade(firstAttempt: firstAttempt)
             attempts: for (attemptIndex, encoderAttempt) in cascade.enumerated() {
                 let isLastAttempt = attemptIndex == cascade.count - 1
