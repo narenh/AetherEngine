@@ -753,7 +753,7 @@ HDR Vivid (CUVA T/UWA 005.1) is built to be backward compatible: the base layer 
 | --- | --- |
 | Stream-copy (lossless into fMP4) | AAC-LC, AC3, EAC3, FLAC, ALAC. See the exceptions below. |
 | Bridged (`AudioBridge`) | TrueHD, MLP, DTS, DTS-HD MA, MP3, MP2, Opus, Vorbis, PCM (raw shapes plus G.711 A-law / mu-law and DVD LPCM), WMA (Standard, Pro, Lossless, Voice), the Flash tail Nellymoser Asao / ADPCM-SWF / Speex, RealAudio (Cook, ATRAC3, Sipro, Lossless, 14.4 / 28.8) and AMR-NB / AMR-WB: decoded to PCM and re-encoded |
-| Surround | 5.1 / 7.1 with correct `AudioChannelLayout` preserved through the wrapper, and PCM up to 16 channels ([PCM wider than 7.1](#pcm-wider-than-71)) |
+| Surround | 5.1 / 7.1 with correct `AudioChannelLayout` preserved through the wrapper, and 7.1.4 / 9.1.6 PCM ([PCM wider than 7.1](#pcm-wider-than-71)) |
 
 Stream-copy exceptions:
 
@@ -821,23 +821,22 @@ Such a track leaves the engine as 24-bit PCM in its own layout instead (`ipcm`, 
 
 #### PCM wider than 7.1
 
-A linear PCM track of more than 8 channels whose speakers are named plays at full width, up to 16 channels (7.1.4, 9.1.6). It is what a server writes when it renders TrueHD Atmos or DTS:X to a bed itself. It needs none of the object-audio traits. Before, the bridge counted anything above 8 channels as unresolved and played it as stereo. `WidePCMLayout` holds the rule.
+A linear PCM track that is a 7.1.4 or 9.1.6 Atmos bed plays at full width. It is what a server writes when it renders TrueHD Atmos or DTS:X to a bed itself. It needs none of the object-audio traits. Before, the bridge counted anything above 8 channels as unresolved and played it as stereo. `WidePCMLayout` holds the rule.
 
 | The track | Needs |
 | --- | --- |
 | Codec | `pcm_s16le/be`, `pcm_s24le/be`, `pcm_s32le/be`, `pcm_f32le/be` or `pcm_f64le/be` |
-| Channels | 9 to 16 |
-| Layout | Named speakers (native or custom order), each once, each one movenc's `chnl` box and CoreAudio both name |
-| Container | One whose demuxer reports the layout: MP4 or MOV with a `chnl` box, MOV with a `chan` box, WAV with a channel mask. Matroska stores only a count for PCM, so a 12-channel `A_PCM` track does not qualify |
+| Layout | Exactly the speakers of the 7.1.4 bed (12) or of the 9.1.6 bed with wides (16), each once, in any order |
+| Container | One whose demuxer reports the layout: MP4 with a `chnl` box carries both beds, MOV or WAV 7.1.4. Matroska stores only a count for PCM, so a 12-channel `A_PCM` track does not qualify |
 
 What the engine does with it:
 
 - **AVPlayer route.** The bridge packs it as 24-bit PCM (`ipcm`, `CODECS="…,ipcm"`) in either bridge mode. FLAC stops at 8 channels and E-AC-3 at 6, so either would fold the heights away. 1.15 Mbit/s per channel: 13.8 Mbit/s for 7.1.4, 18.4 Mbit/s for 9.1.6.
 - **Software host.** `AudioDecoder` keeps the width and stamps the sample buffers with the same layout.
-- **Order.** A layout that is an Atmos bed speaker for speaker (FFmpeg's `7.1.4`, `5.1.4`, or 9.1.6 with wides) leaves in CoreAudio's order for that bed, so it reads back as `Atmos_7_1_4` / `Atmos_9_1_6`, the format the rendered bed was measured in ([PCM or APAC](#pcm-or-apac)). Any other carried layout keeps its own order and reads back with one label per channel. FFmpeg's own `9.1.6` is one of those: it names the extra front pair FLC/FRC (CoreAudio's Lc/Rc), where the Atmos 9.1.6 bed has wides (WL/WR).
+- **Order.** The track leaves in CoreAudio's order for its bed, the order `PCMBedPacker` writes the engine's own rendered bed in, so it reads back as `Atmos_7_1_4` / `Atmos_9_1_6`, the format that bed was measured in ([PCM or APAC](#pcm-or-apac)).
 - **tvOS.** On an all-HDMI route the session runs `AtmosOutputActivator`, as for a rendered bed. Without it some sinks stay on stereo PCM.
 - **Shaping.** A `maxChannels` cap folds the track (8 included, which caps only a wide source), with the heights and wides folded in rather than dropped. Binaural renders every channel. Dialogue, compression and loudness alone keep the full width.
-- **Anything else above 8 channels** plays as stereo, as before, and the log says why (`cannot keep its width: …`).
+- **Anything else above 8 channels** plays as stereo, as before, and the log says why (`cannot keep its width: …`). That includes 5.1.4, 7.1.2 and FFmpeg's own `9.1.6`, which names its extra front pair FLC/FRC (CoreAudio's Lc/Rc) where the Atmos 9.1.6 bed has wides (WL/WR).
 - **If the PCM track cannot be built,** the FLAC fallback carries 7.1, everything else folded in.
 
 **The host picks the mode (AE#794).** The engine does not pick between the two from the route, because it cannot tell them apart. With tvOS's Continuous Audio Connection on, every HDMI route reports 32 unlabelled channels, whatever the sink takes. An eARC soundbar and a legacy-ARC one look the same, and a wrong FLAC pick on the second plays stereo.

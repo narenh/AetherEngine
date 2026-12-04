@@ -373,7 +373,9 @@ final class AudioBridge: @unchecked Sendable {
         let wideVerdict = containerChannels > 0
             ? WidePCMLayout.verdict(codecID: srcCodecID, layout: &srcCodecpar.pointee.ch_layout)
             : WidePCMLayout.verdict(codecID: srcCodecID, layout: &dec.pointee.ch_layout)
-        let carriesWide = wideVerdict == .carried
+        let carriedBed: SpatialSpeakerLayout?
+        if case .carried(let bed) = wideVerdict { carriedBed = bed } else { carriedBed = nil }
+        let carriesWide = carriedBed != nil
         sourceIsWidePCM = carriesWide
         let resolvedChannels: Int32
         let resolvedSource: String
@@ -499,9 +501,9 @@ final class AudioBridge: @unchecked Sendable {
         // mix its front-of-centre pair into the fronts.
         var encLayout = AVChannelLayout()
         defer { av_channel_layout_uninit(&encLayout) }
-        if packsPCM, carriesWide, nChannels > 8, sourceLayout.nb_channels == nChannels {
-            // The matching Atmos bed's order where there is one, the format the rendered bed was measured in.
-            WidePCMLayout.outputLayout(for: &sourceLayout, into: &encLayout)
+        if packsPCM, let bed = carriedBed, nChannels == Int32(bed.channelCount) {
+            // The bed's own order, the format the rendered bed leaves in and was measured in.
+            WidePCMLayout.outputLayout(for: bed, into: &encLayout)
         } else if packsPCM, sourceLayout.nb_channels == nChannels, sourceLayout.order != AV_CHANNEL_ORDER_UNSPEC {
             _ = av_channel_layout_copy(&encLayout, &sourceLayout)
         } else {

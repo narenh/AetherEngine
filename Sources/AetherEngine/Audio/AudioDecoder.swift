@@ -10,7 +10,7 @@ import os
 
 /// FFmpeg software audio decoder: compressed AVPackets -> multichannel interleaved Float32 PCM in CMSampleBuffers
 /// for AVSampleBufferAudioRenderer. Uses libswresample to interleaved Float32 at source rate/channels (up to 7.1,
-/// or a wide PCM source's own layout up to 16 channels, `WidePCMLayout`) with proper AudioChannelLayout. Non-Atmos tracks only; EAC3+JOC Atmos passes through AVPlayer.
+/// or a 7.1.4 / 9.1.6 PCM bed, `WidePCMLayout`) with proper AudioChannelLayout. Non-Atmos tracks only; EAC3+JOC Atmos passes through AVPlayer.
 final class AudioDecoder: @unchecked Sendable {
 
     private var codecContext: UnsafeMutablePointer<AVCodecContext>?
@@ -25,9 +25,9 @@ final class AudioDecoder: @unchecked Sendable {
     /// Source stream time base for PTS conversion.
     private var timeBase: AVRational = AVRational(num: 1, den: 90000)
     private var codecID: AVCodecID = AV_CODEC_ID_NONE
-    /// CoreAudio's layout for an output above 8 channels (`WidePCMLayout.coreAudioLayout`); nil at 8 or fewer,
-    /// which keep `audioChannelLayoutTag(for:)`.
-    private var wideCoreAudioLayout: (tag: AudioChannelLayoutTag, labels: [AudioChannelLabel])?
+    /// The Atmos bed an output above 8 channels is (`WidePCMLayout`); nil at 8 or fewer, which keep
+    /// `audioChannelLayoutTag(for:)`.
+    private var wideBed: SpatialSpeakerLayout?
 
     /// TrueHD/MLP/lossless emit ~40-sample frames (0.83ms @48kHz); feeding 1200+ tiny CMSampleBuffers/sec makes
     /// AVSampleBufferAudioRenderer accept them then silently drop multichannel output. Coalesce to >= this many
@@ -246,7 +246,6 @@ final class AudioDecoder: @unchecked Sendable {
         var outLayout = AVChannelLayout()
         // #401: this is the order the stamped layout has to name, so both come from one place.
         makeOutputLayout(channels, frame: frame, into: &outLayout)
-        wideCoreAudioLayout = channels > 8 ? WidePCMLayout.coreAudioLayout(for: &outLayout) : nil
 
         // Input layout: frame's if valid, else a synthesised default. Key for TrueHD 7.1 (the frame has it right
         // after decoding even when codecpar didn't).
@@ -418,12 +417,15 @@ final class AudioDecoder: @unchecked Sendable {
         close()
     }
 
-    /// The layout the resampler writes for `width` channels: above 8 only a wide PCM source gets there,
-    /// and it keeps its own speakers (in the matching Atmos bed's order where there is one).
+    /// The layout the resampler writes for `width` channels: above 8 only a carried wide PCM source gets
+    /// there, and it leaves in its bed's order. Records that bed for the format description.
     private func makeOutputLayout(_ width: Int32, frame: UnsafeMutablePointer<AVFrame>, into layout: inout AVChannelLayout) {
-        if width > 8, frame.pointee.ch_layout.nb_channels == width {
-            WidePCMLayout.outputLayout(for: &frame.pointee.ch_layout, into: &layout)
+        if width > 8, frame.pointee.ch_layout.nb_channels == width,
+           let bed = WidePCMLayout.bed(codecID: codecID, layout: &frame.pointee.ch_layout) {
+            wideBed = bed
+            WidePCMLayout.outputLayout(for: bed, into: &layout)
         } else {
+            wideBed = nil
             makeResamplerOutputLayout(width, into: &layout)
         }
     }
@@ -443,29 +445,21 @@ final class AudioDecoder: @unchecked Sendable {
             mReserved: 0
         )
 
-        let layoutTag = wideCoreAudioLayout?.tag ?? audioChannelLayoutTag(for: channels)
-        let labels = wideCoreAudioLayout?.labels ?? []
-        // A channel-description layout runs past the struct's one declared description.
-        let offset = MemoryLayout<AudioChannelLayout>.offset(of: \.mChannelDescriptions)!
-        let layoutSize = max(MemoryLayout<AudioChannelLayout>.size,
-                             offset + labels.count * MemoryLayout<AudioChannelDescription>.stride)
-        let raw = UnsafeMutableRawPointer.allocate(byteCount: layoutSize, alignment: MemoryLayout<AudioChannelLayout>.alignment)
-        defer { raw.deallocate() }
-        raw.initializeMemory(as: UInt8.self, repeating: 0, count: layoutSize)
-        let layout = raw.bindMemory(to: AudioChannelLayout.self, capacity: 1)
-        layout.pointee.mChannelLayoutTag = layoutTag
-        layout.pointee.mNumberChannelDescriptions = UInt32(labels.count)
-        let descriptions = (raw + offset).bindMemory(to: AudioChannelDescription.self, capacity: max(labels.count, 1))
-        for (i, label) in labels.enumerated() {
-            descriptions[i] = AudioChannelDescription(mChannelLabel: label, mChannelFlags: [], mCoordinates: (0, 0, 0))
-        }
+        let layoutTag = wideBed?.channelLayoutTag ?? audioChannelLayoutTag(for: channels)
+        var layout = AudioChannelLayout(
+            mChannelLayoutTag: layoutTag,
+            mChannelBitmap: [],
+            mNumberChannelDescriptions: 0,
+            mChannelDescriptions: (AudioChannelDescription())
+        )
+        let layoutSize = MemoryLayout<AudioChannelLayout>.size
 
         var formatDesc: CMAudioFormatDescription?
         let status = CMAudioFormatDescriptionCreate(
             allocator: kCFAllocatorDefault,
             asbd: &asbd,
             layoutSize: layoutSize,
-            layout: layout,
+            layout: &layout,
             magicCookieSize: 0,
             magicCookie: nil,
             extensions: nil,
