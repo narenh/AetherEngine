@@ -77,41 +77,12 @@ enum AudioShapingMatrix {
                               buf.baseAddress, inCount, AV_MATRIX_ENCODING_NONE, nil)
         }
         guard built >= 0 else { return nil }
-        foldWides(&matrix, input: input, output: output, inCount: inCount, outCount: outCount)
         guard lift > 1 else { return matrix }
 
         if let centre = frontCentreIndex(of: input) {
             for o in 0..<outCount { matrix[o * inCount + centre] *= lift }
         }
         return matrix
-    }
-
-    /// libswresample drops a wide pair (WL/WR) it has no output for: its fold knows front-of-centre,
-    /// sides and backs, not wides, so a 9.1.6 bed capped to 7.1 or stereo lost two speakers outright.
-    /// A wide sits between the front and the side speaker, so its column becomes the front's and the
-    /// side's columns at -3 dB each (the front's alone where the source has no side or back on that side).
-    /// Only for a wide PCM source (more than 8 channels): an 8-channel fold stays exactly libswresample's.
-    static func foldWides(_ matrix: inout [Double], input: UnsafePointer<AVChannelLayout>,
-                          output: UnsafePointer<AVChannelLayout>, inCount: Int, outCount: Int) {
-        guard inCount > 8 else { return }
-        func index(_ channel: AVChannel) -> Int? {
-            let i = av_channel_layout_index_from_channel(input, channel)
-            return i >= 0 && Int(i) < inCount ? Int(i) : nil
-        }
-        func column(_ c: Int) -> [Double] { (0..<outCount).map { matrix[$0 * inCount + c] } }
-        let pairs: [(AVChannel, AVChannel, [AVChannel])] = [
-            (AV_CHAN_WIDE_LEFT, AV_CHAN_FRONT_LEFT, [AV_CHAN_SIDE_LEFT, AV_CHAN_BACK_LEFT]),
-            (AV_CHAN_WIDE_RIGHT, AV_CHAN_FRONT_RIGHT, [AV_CHAN_SIDE_RIGHT, AV_CHAN_BACK_RIGHT]),
-        ]
-        let half = 0.5.squareRoot()
-        for (wide, front, surrounds) in pairs {
-            guard let w = index(wide), column(w).allSatisfy({ $0 == 0 }), let f = index(front) else { continue }
-            let frontColumn = column(f)
-            let surroundColumn = surrounds.lazy.compactMap(index).first.map(column)
-            for o in 0..<outCount {
-                matrix[o * inCount + w] = surroundColumn.map { half * frontColumn[o] + half * $0[o] } ?? frontColumn[o]
-            }
-        }
     }
 
     /// Whether the source carries a front centre the matrix can lift. Read in the default order for

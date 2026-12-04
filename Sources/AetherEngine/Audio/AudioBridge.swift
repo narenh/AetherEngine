@@ -61,8 +61,8 @@ final class AudioBridge: @unchecked Sendable {
     /// needed a sink that takes multichannel PCM, and E-AC-3 would trade lossless for a sink this track
     /// never asked for.
     ///
-    /// A 7.1.4 or 9.1.6 PCM bed (`WidePCMLayout`, `.lossless` only) is PCM too, when nothing shapes it
-    /// below 9 channels: FLAC stops at 8, so it would fold away the heights the track exists to carry.
+    /// A 7.1.4 or 9.1.6 PCM bed (`WidePCMLayout`, `.lossless`, no shaping) is PCM too: FLAC stops at 8,
+    /// so it would fold away the heights the track exists to carry.
     static func bridgeEncoder(for mode: Mode, sourceChannels: Int32, flacCarriesLayout: Bool = true,
                               sourceIsFLAC: Bool = false, widePCM: Bool = false) -> AVCodecID {
         if widePCM && sourceChannels > 8 { return pcmOutputCodecID }
@@ -228,9 +228,6 @@ final class AudioBridge: @unchecked Sendable {
     /// `AudioShapingGraph`, which ends in the encoder's own format: a fold or a lift resampled
     /// straight into S16/S32 would be clipped inside libswresample before the limiter ever saw it.
     private let shaping: AudioShaping
-    private let shapes: Bool
-    /// The source is a carried wide PCM layout (`WidePCMLayout`).
-    private var sourceIsWidePCM = false
     private var shapingStage: AudioShapingStage?
     private var swrOutFmt: AVSampleFormat = AV_SAMPLE_FMT_FLTP
     /// Width of what the resampler writes: the encoder's, or the source's bed while it goes binaural.
@@ -301,10 +298,9 @@ final class AudioBridge: @unchecked Sendable {
     ) throws {
         self.srcTimeBase = srcTimeBase
         self.mode = mode
-        // Binaural alone leaves a mono or stereo source as it is (no stage, no limiter). A cap of 8 shapes
-        // only a source wider than that, so whether this bridge shapes is fixed here, not read off the value.
-        self.shapes = shaping.isActive(forSourceChannels: srcCodecpar.pointee.ch_layout.nb_channels)
-        self.shaping = self.shapes ? shaping.clamped : AudioShaping()
+        // Binaural alone leaves a mono or stereo source as it is (no stage, no limiter).
+        self.shaping = shaping.isActive(forSourceChannels: srcCodecpar.pointee.ch_layout.nb_channels)
+            ? shaping.clamped : AudioShaping()
 
         // 1. Source decoder
         let srcCodecID = srcCodecpar.pointee.codec_id
@@ -367,14 +363,14 @@ final class AudioBridge: @unchecked Sendable {
         // 5.1/7.1, which the WARNING logs as a repro (proper fix: peek the first packet before opening the encoder).
         let containerChannels = srcCodecpar.pointee.ch_layout.nb_channels
         let decoderChannels = dec.pointee.ch_layout.nb_channels
-        // A linear PCM track above 8 channels keeps its width when its speakers are named (`WidePCMLayout`).
+        // A 7.1.4 or 9.1.6 PCM bed keeps its width (`WidePCMLayout`). Shaped, it folds to 7.1 first, so the
+        // shaping runs on the 8-channel layouts it was built and tested on.
         let wideVerdict = containerChannels > 0
             ? WidePCMLayout.verdict(codecID: srcCodecID, layout: &srcCodecpar.pointee.ch_layout, mode: mode)
             : WidePCMLayout.verdict(codecID: srcCodecID, layout: &dec.pointee.ch_layout, mode: mode)
         let carriedBed: SpatialSpeakerLayout?
         if case .carried(let bed) = wideVerdict { carriedBed = bed } else { carriedBed = nil }
-        let carriesWide = carriedBed != nil
-        sourceIsWidePCM = carriesWide
+        let carriesWide = carriedBed != nil && !self.shaping.isActive
         let resolvedChannels: Int32
         let resolvedSource: String
         if containerChannels > 0 && containerChannels <= 8 {
@@ -383,6 +379,9 @@ final class AudioBridge: @unchecked Sendable {
         } else if carriesWide {
             resolvedChannels = containerChannels > 0 ? containerChannels : decoderChannels
             resolvedSource = containerChannels > 0 ? "container, wide PCM" : "decoder, wide PCM"
+        } else if carriedBed != nil {
+            resolvedChannels = 8
+            resolvedSource = "wide PCM folded to 7.1 for shaping"
         } else if decoderChannels > 0 && decoderChannels <= 8 {
             resolvedChannels = decoderChannels
             resolvedSource = "decoder"
@@ -410,7 +409,7 @@ final class AudioBridge: @unchecked Sendable {
         // further if the cap is bumped per Nomis101's PR 21668). FLAC = 0 (VBR).
         // AE#923: a channel cap decides the encoder like a source of that many channels would, so a
         // 5.1 source capped to stereo is FLAC, not stereo E-AC-3.
-        let shapedChannels = shapes
+        let shapedChannels = self.shaping.isActive
             ? self.shaping.outputChannels(forSource: resolvedChannels) : resolvedChannels
         // AE#1120: the layout the source states, the container's unless it only knows a count. Shaping
         // writes a layout of its own, so FLAC labels a shaped output whatever the source was.
@@ -421,7 +420,7 @@ final class AudioBridge: @unchecked Sendable {
         } else {
             _ = av_channel_layout_copy(&sourceLayout, &dec.pointee.ch_layout)
         }
-        let flacCarriesLayout = shapes || FLACChannelLabels.carries(&sourceLayout)
+        let flacCarriesLayout = self.shaping.isActive || FLACChannelLabels.carries(&sourceLayout)
         let encoderCodecID = forcedEncoder
             ?? Self.bridgeEncoder(for: mode, sourceChannels: shapedChannels, flacCarriesLayout: flacCarriesLayout,
                                   sourceIsFLAC: srcCodecID == AV_CODEC_ID_FLAC, widePCM: carriesWide)
@@ -483,7 +482,7 @@ final class AudioBridge: @unchecked Sendable {
             + "sourceChannels=\(resolvedChannels) "
             + "encoderChannels=\(nChannels) bitRate=\(logBitRate) "
             + "(source=\(resolvedSource), container=\(containerChannels), decoder=\(decoderChannels))"
-            + (shapes ? " AE#923 shaping \(self.shaping.summary)" : ""),
+            + (self.shaping.isActive ? " AE#923 shaping \(self.shaping.summary)" : ""),
             category: .session
         )
 
@@ -563,7 +562,7 @@ final class AudioBridge: @unchecked Sendable {
         // Remember the input config so resampleAndPushIntoFIFO knows when a decoded frame diverges from it.
         swrInput.adopt(layout: &inLayout, format: inFmt, rate: inRate)
 
-        if shapes {
+        if self.shaping.isActive {
             let stage = AudioShapingStage(shaping: self.shaping, outputFormat: pcmSampleFmt)
             shapingStage = stage
             if !stage.configure(sampleRate: sampleRate, outputLayout: &enc.pointee.ch_layout,
@@ -596,7 +595,7 @@ final class AudioBridge: @unchecked Sendable {
             cleanup()
             throw AudioBridgeError.resamplerAllocFailed(code: swrRet)
         }
-        Self.applyFold(shapingStage, wide: carriesWide, to: swrAllocated, input: &inLayout, output: &swrOutLayout)
+        shapingStage?.applyMatrix(to: swrAllocated, input: &inLayout, output: &swrOutLayout)
         let initRet = swr_init(swrCtx)
         guard initRet >= 0 else {
             cleanup()
@@ -617,31 +616,6 @@ final class AudioBridge: @unchecked Sendable {
 
     deinit {
         cleanup()
-    }
-
-    /// The shaping matrix when shaping runs. Without it, a source above 8 channels folded into fewer (the
-    /// FLAC fallback for a wide PCM source whose PCM header failed) gets the same fold with no lift, so
-    /// its wides are not dropped (`AudioShapingMatrix.foldWides`). Anything else, a refused wide source
-    /// included, keeps libswresample's own.
-    private static func applyFold(_ stage: AudioShapingStage?, wide: Bool, to swr: OpaquePointer,
-                                  input: UnsafePointer<AVChannelLayout>, output: UnsafePointer<AVChannelLayout>) {
-        if let stage {
-            stage.applyMatrix(to: swr, input: input, output: output)
-        } else if wide, input.pointee.nb_channels > 8, output.pointee.nb_channels < input.pointee.nb_channels,
-                  var matrix = AudioShapingMatrix.coefficients(input: input, output: output, dialogueGain: 1) {
-            // No limiter runs here, so the fold is normalized the way libswresample normalizes its own for
-            // an integer output: the loudest output row sums to 1 at most.
-            let inCount = Int(input.pointee.nb_channels)
-            let peak = (0..<Int(output.pointee.nb_channels)).map { o in
-                (0..<inCount).reduce(0) { $0 + abs(matrix[o * inCount + $1]) }
-            }.max() ?? 1
-            if peak > 1 { matrix = matrix.map { $0 / peak } }
-            let ret = matrix.withUnsafeBufferPointer { swr_set_matrix(swr, $0.baseAddress, input.pointee.nb_channels) }
-            if ret < 0 {
-                EngineLog.emit("[AudioBridge] swr_set_matrix refused the wide fold (\(ret)); libswresample's own stands",
-                               category: .session)
-            }
-        }
     }
 
     func close() {
@@ -1216,7 +1190,7 @@ final class AudioBridge: @unchecked Sendable {
             nil
         )
         if setRet >= 0, let scratchCtx = scratch {
-            Self.applyFold(shapingStage, wide: sourceIsWidePCM, to: scratchCtx, input: &sf.pointee.ch_layout, output: &outLayout)
+            shapingStage?.applyMatrix(to: scratchCtx, input: &sf.pointee.ch_layout, output: &outLayout)
         }
         let initRet = setRet >= 0 && scratch != nil ? swr_init(scratch) : setRet
         guard initRet >= 0 else {
@@ -1243,7 +1217,7 @@ final class AudioBridge: @unchecked Sendable {
         // the encoder from the first decoded frame) is the follow-up if this ever fires on real material.
         // AE#923: shaping changes the layout on purpose and is not lossless to begin with.
         // A wide PCM source leaves in the matching bed's order, a reorder that stays bit-perfect.
-        if mode == .lossless, !shapes,
+        if mode == .lossless, !shaping.isActive,
            frameRate != enc.pointee.sample_rate
             || (av_channel_layout_compare(&sf.pointee.ch_layout, &enc.pointee.ch_layout) != 0
                 && !WidePCMLayout.sameSpeakers(&sf.pointee.ch_layout, &enc.pointee.ch_layout)) {

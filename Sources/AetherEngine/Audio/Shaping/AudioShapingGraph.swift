@@ -116,11 +116,8 @@ final class AudioShapingGraph {
     /// refuses); the caller then plays unshaped and says so.
     init?(shaping: AudioShaping, sampleRate: Int32, layout: UnsafePointer<AVChannelLayout>,
           sourceHasCentre: Bool, outputFormat: AVSampleFormat, normalizer carried: LoudnessNormalizer? = nil) {
-        // Room for a 16-channel custom order ("16 channels (FL+FR+...)"); 64 bytes cut a wide PCM bed's
-        // description short, and abuffer refused the stump.
-        var described = [CChar](repeating: 0, count: 256)
-        let needed = av_channel_layout_describe(layout, &described, described.count)
-        guard needed >= 0, Int(needed) <= described.count else { return nil }
+        var described = [CChar](repeating: 0, count: 64)
+        guard av_channel_layout_describe(layout, &described, described.count) >= 0 else { return nil }
         let layoutDescription = String(decoding: described.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
         let enhance = Self.usesStereoDialogueEnhance(shaping: shaping, outputChannels: layout.pointee.nb_channels,
                                                       sourceHasCentre: sourceHasCentre)

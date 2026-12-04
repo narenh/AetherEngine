@@ -18,7 +18,8 @@ the public-API contract.
   Matroska) now goes out as 24-bit PCM on the AVPlayer route and on the software host under
   `audioBridgeMode = .lossless`, without the object-audio traits. `.surroundCompat` keeps it stereo. It
   leaves in CoreAudio's order for its `Atmos_*` tag, and tvOS runs the Atmos output activator for it as for a
-  rendered bed. Any other layout above 8 channels plays as before, and the log says why (`docs/formats.md`).
+  rendered bed. Active audio shaping folds it to 7.1 first. Any other layout above 8 channels plays as before,
+  and the log says why (`docs/formats.md`).
 
 - **`rebufferProgress` says how far a rebuffer is from resuming (AE#1168).** A host knew only that playback
   was rebuffering, not the threshold it waits for, so any bar it drew was a guess: it filled before playback

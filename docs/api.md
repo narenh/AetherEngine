@@ -1488,7 +1488,7 @@ It does nothing in these cases. Every refusal is logged, so a picker that does n
 
 `audioShaping` / `setAudioShaping(_:)` take an `AudioShaping`, which carries:
 
-- a channel cap (`maxChannels`). 8 caps only a PCM source wider than 7.1 ([formats › PCM wider than 7.1](formats.md#pcm-wider-than-71)); every other source has 8 channels or fewer.
+- a channel cap (`maxChannels`)
 - a dialogue lift (`dialogueGainDB`)
 - night-mode compression (`compressor`; `AudioShaping.Compressor.night` is the engine's preset). With `ratio: 1` it is a plain gain of `makeupGainDB` into the limiter.
 - a loudness target (`loudnessTargetLUFS`, clamped to `AudioShaping.loudnessTargetRange`, -36 to -12 LUFS). It raises a quiet source to that programme loudness, by at most `AudioShaping.maxLoudnessGainDB` (18 dB), and never lowers one (AE#1036).

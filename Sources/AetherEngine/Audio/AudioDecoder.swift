@@ -215,9 +215,11 @@ final class AudioDecoder: @unchecked Sendable {
     private func resolvedOutput(for frame: UnsafeMutablePointer<AVFrame>) -> (rate: Int32, channels: Int32) {
         let rate = frame.pointee.sample_rate > 0 ? frame.pointee.sample_rate : sampleRate
         let frameChannels = frame.pointee.ch_layout.nb_channels
-        let wide = frameChannels > 8 && WidePCMLayout.carries(codecID: codecID, layout: &frame.pointee.ch_layout, mode: bridgeMode)
+        // A carried bed keeps its width unshaped; shaped, it folds to 7.1 (`channels` is its width).
+        let wide = frameChannels > 8 && !shaping.isActive
+            && WidePCMLayout.carries(codecID: codecID, layout: &frame.pointee.ch_layout, mode: bridgeMode)
         var width = frameChannels > 0 && (frameChannels <= 8 || wide) ? frameChannels : min(channels, 8)
-        if shaping.isActive(forSourceChannels: width) { width = shaping.outputChannels(forSource: width) }
+        if shaping.isActive { width = shaping.outputChannels(forSource: width) }
         return (rate, width)
     }
 

@@ -82,14 +82,11 @@ enum WidePCMLayout {
         bed(codecID: codecID, layout: layout, mode: mode) != nil
     }
 
-    /// Whether a PCM decode of this track keeps more than 8 channels: carried, and no `AudioShaping`
-    /// cap or binaural render takes it to 8 or fewer.
+    /// Whether a PCM decode of this track keeps more than 8 channels: carried, and not shaped. Active
+    /// `AudioShaping` folds a carried bed to 7.1 first, so shaping only ever runs on 8 channels or fewer.
     static func decodesWide(_ codecpar: UnsafeMutablePointer<AVCodecParameters>, shaping: AudioShaping,
                             mode: AudioBridgeMode) -> Bool {
-        let count = codecpar.pointee.ch_layout.nb_channels
-        guard carries(codecID: codecpar.pointee.codec_id, layout: &codecpar.pointee.ch_layout, mode: mode) else { return false }
-        let shaped = shaping.isActive(forSourceChannels: count) ? shaping.outputChannels(forSource: count) : count
-        return shaped > 8
+        !shaping.isActive && carries(codecID: codecpar.pointee.codec_id, layout: &codecpar.pointee.ch_layout, mode: mode)
     }
 
     /// The bed whose speakers `layout` names exactly, each once, in any order. FFmpeg's own `7.1.4` is
