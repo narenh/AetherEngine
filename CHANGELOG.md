@@ -12,6 +12,14 @@ the public-API contract.
 
 ### Added
 
+- **PCM of more than 8 channels plays at full width.** A 7.1.4 or 9.1.6 PCM track, such as a server's own
+  render of TrueHD Atmos or DTS:X, played as stereo: the bridge counted anything above 8 channels as
+  unresolved. A linear PCM track of 9 to 16 channels with named speakers (MP4 or MOV with a `chnl` box, not
+  Matroska) now goes out as 24-bit PCM in its own speakers on the AVPlayer route, in
+  either bridge mode and without the object-audio traits. An Atmos bed leaves in CoreAudio's order for its
+  `Atmos_*` tag, and tvOS runs the Atmos output activator for it as for a rendered bed. Any other layout above
+  8 channels plays as before, and the log says why (`docs/formats.md`).
+
 - **`rebufferProgress` says how far a rebuffer is from resuming (AE#1168).** A host knew only that playback
   was rebuffering, not the threshold it waits for, so any bar it drew was a guess: it filled before playback
   resumed, or playback resumed at 40 %. The value carries the buffered seconds, the target and a 0 to 1

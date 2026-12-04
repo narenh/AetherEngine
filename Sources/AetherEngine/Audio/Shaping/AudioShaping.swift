@@ -17,7 +17,8 @@ import Foundation
 public struct AudioShaping: Sendable, Equatable, Hashable {
 
     /// Upper bound on the channels the session outputs; nil keeps the source's (today's behaviour).
-    /// Brought into 1...8. A source with fewer channels is never upmixed.
+    /// Brought into 1...8. A source with fewer channels is never upmixed. 8 caps only a wide PCM source
+    /// (`WidePCMLayout`, up to 16 channels), which it folds to 7.1; every other source has 8 or fewer.
     public var maxChannels: Int?
 
     /// Gain on the dialogue, in dB, clamped to 0...`maxDialogueGainDB`. On a source with a front
@@ -148,7 +149,7 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
     }
 
     /// Whether this value asks for anything at all. An inactive value leaves every route as it was.
-    /// A cap of 8 is no cap: nothing the engine carries has more.
+    /// A cap of 8 counts only against a source wider than that (`isActive(forSourceChannels:)`).
     public var isActive: Bool {
         let c = clamped
         return (c.maxChannels ?? 8) < 8 || c.dialogueGainDB > 0 || c.compressor != nil || c.loudnessTargetLUFS != nil
@@ -158,8 +159,11 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
     /// Whether this value changes anything for a source of `sourceChannels` channels (0 when not
     /// known yet). Binaural alone renders nothing for mono or stereo, so such a track keeps its
     /// stream copy instead of a decode, a limiter and a FLAC encode that would change nothing.
+    ///
+    /// A cap of 8 is active for a source of more than 8 channels: a wide PCM source would otherwise keep
+    /// its 12 or 16, and one the engine cannot carry wide ends up as stereo either way.
     func isActive(forSourceChannels sourceChannels: Int32) -> Bool {
-        guard isActive else { return false }
+        guard isActive else { return clamped.maxChannels == 8 && sourceChannels > 8 }
         return !(isBinauralOnly && sourceChannels > 0 && sourceChannels <= 2)
     }
 
@@ -219,7 +223,10 @@ public enum AudioShapingState: String, Sendable, Equatable, CaseIterable {
     case unavailable
 
     static func derive(shaping: AudioShaping, pipelineApplies: Bool?) -> AudioShapingState {
-        guard shaping.isActive, let pipelineApplies else { return .off }
+        // A cap of 8 is idle for `isActive` and still applies to a wide PCM source, so a pipeline that
+        // reports it applied counts.
+        let capsWide = shaping.clamped.maxChannels == 8 && pipelineApplies == true
+        guard shaping.isActive || capsWide, let pipelineApplies else { return .off }
         return pipelineApplies ? .applied : .unavailable
     }
 }

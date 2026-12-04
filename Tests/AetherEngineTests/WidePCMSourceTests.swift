@@ -1,0 +1,415 @@
+import Testing
+import Foundation
+import AVFoundation
+import CoreMedia
+import AetherLibavcodec
+import AetherLibavformat
+import AetherLibavutil
+@testable import AetherEngine
+
+/// A linear PCM source wider than 7.1 with named speakers (7.1.4, 9.1.6) plays at full width, as 24-bit PCM
+/// in its own speakers, instead of as stereo. A server that renders TrueHD Atmos or DTS:X to a bed serves
+/// exactly this, and it must play in a build without the object-audio traits.
+@Suite("Wide PCM sources keep every channel", .timeLimit(.minutes(3)))
+struct WidePCMSourceTests {
+
+    // MARK: - Fixtures
+
+    static let frames = 4_800
+    static let framesPerPacket = 1_024
+
+    /// Channel c carries `(c + 1) * 10_000 + frame % 97` in 24 bits, so any reorder, fold or gain shows.
+    static func sample(channel: Int, frame: Int) -> Int32 { Int32((channel + 1) * 10_000 + frame % 97) }
+
+    /// The 9.1.6 bed with wides as a custom order unlike CoreAudio's, so the bridge has to reorder it.
+    static let shuffled916 = "FL+FR+FC+LFE+BL+BR+SL+SR+WL+WR+TFL+TFR+TSL+TSR+TBL+TBR"
+
+    static func layout(_ name: String) throws -> AVChannelLayout {
+        var layout = AVChannelLayout()
+        try #require(av_channel_layout_from_string(&layout, name) >= 0, "FFmpeg knows \(name)")
+        return layout
+    }
+
+    /// `pcm_s24le` codec parameters at 48 kHz in `name`, freed by the caller.
+    /// `unnamed` keeps only the count, the way Matroska describes a PCM track.
+    static func codecpar(_ name: String, codec: AVCodecID = AV_CODEC_ID_PCM_S24LE,
+                         unnamed: Bool = false) throws -> UnsafeMutablePointer<AVCodecParameters> {
+        let cp = try #require(avcodec_parameters_alloc())
+        cp.pointee.codec_type = AVMEDIA_TYPE_AUDIO
+        cp.pointee.codec_id = codec
+        cp.pointee.sample_rate = 48_000
+        try #require(av_channel_layout_from_string(&cp.pointee.ch_layout, name) >= 0, "FFmpeg knows \(name)")
+        if unnamed {
+            let count = cp.pointee.ch_layout.nb_channels
+            av_channel_layout_uninit(&cp.pointee.ch_layout)
+            cp.pointee.ch_layout.order = AV_CHANNEL_ORDER_UNSPEC
+            cp.pointee.ch_layout.nb_channels = count
+        }
+        cp.pointee.bits_per_coded_sample = 24
+        cp.pointee.block_align = cp.pointee.ch_layout.nb_channels * 3
+        return cp
+    }
+
+    static func free(_ cp: UnsafeMutablePointer<AVCodecParameters>) {
+        var p: UnsafeMutablePointer<AVCodecParameters>? = cp
+        avcodec_parameters_free(&p)
+    }
+
+    /// Source packets of interleaved S24LE, pts in 1/48000. Freed by the caller.
+    static func packets(channels: Int) throws -> [UnsafeMutablePointer<AVPacket>] {
+        var out: [UnsafeMutablePointer<AVPacket>] = []
+        var frame = 0
+        while frame < frames {
+            let n = min(framesPerPacket, frames - frame)
+            let packet = try #require(av_packet_alloc())
+            try #require(av_new_packet(packet, Int32(n * channels * 3)) >= 0)
+            let data = try #require(packet.pointee.data)
+            var o = 0
+            for f in 0..<n {
+                for c in 0..<channels {
+                    let v = sample(channel: c, frame: frame + f)
+                    data[o] = UInt8(truncatingIfNeeded: v)
+                    data[o + 1] = UInt8(truncatingIfNeeded: v >> 8)
+                    data[o + 2] = UInt8(truncatingIfNeeded: v >> 16)
+                    o += 3
+                }
+            }
+            packet.pointee.pts = Int64(frame)
+            packet.pointee.dts = Int64(frame)
+            packet.pointee.duration = Int64(n)
+            out.append(packet)
+            frame += n
+        }
+        return out
+    }
+
+    static func freePackets(_ packets: [UnsafeMutablePointer<AVPacket>]) {
+        for p in packets { var pp: UnsafeMutablePointer<AVPacket>? = p; av_packet_free(&pp) }
+    }
+
+    static func channels(_ layout: UnsafePointer<AVChannelLayout>) -> [AVChannel] {
+        WidePCMLayout.channelsInOrder(layout)
+    }
+
+    /// Bridges `name` and hands over the bridge and its output packets.
+    private func bridge(_ name: String, mode: AudioBridgeMode = .lossless, shaping: AudioShaping = AudioShaping(),
+                        unnamed: Bool = false,
+                        _ body: (AudioBridge, [UnsafeMutablePointer<AVPacket>]) throws -> Void) throws {
+        let cp = try Self.codecpar(name, unnamed: unnamed)
+        defer { Self.free(cp) }
+        let source = try Self.packets(channels: Int(cp.pointee.ch_layout.nb_channels))
+        defer { Self.freePackets(source) }
+        let bridge = try AudioBridge(srcCodecpar: cp, srcTimeBase: AVRational(num: 1, den: 48_000),
+                                     mode: mode, shaping: shaping)
+        defer { bridge.close() }
+        var out: [UnsafeMutablePointer<AVPacket>] = []
+        defer { for p in out { var pp: UnsafeMutablePointer<AVPacket>? = p; trackedPacketFree(&pp) } }
+        for p in source { out.append(contentsOf: try bridge.feed(packet: p)) }
+        out.append(contentsOf: bridge.flush())
+        try body(bridge, out)
+    }
+
+    // MARK: - Which sources count
+
+    @Test("named layouts of 9 to 16 linear PCM channels are carried", arguments: [
+        "7.1.4", "9.1.6", "5.1.4", "7.1.2", "9.1.4", "7.2.3", shuffled916,
+    ])
+    func carried(name: String) throws {
+        var layout = try Self.layout(name)
+        defer { av_channel_layout_uninit(&layout) }
+        for codec in WidePCMLayout.linearPCMCodecs {
+            #expect(WidePCMLayout.verdict(codecID: codec, layout: &layout) == .carried, "\(name)")
+        }
+    }
+
+    @Test("8 channels or fewer are not this rule's business", arguments: ["stereo", "5.1", "7.1", "7.1(wide)", "5.1.2"])
+    func notWide(name: String) throws {
+        var layout = try Self.layout(name)
+        defer { av_channel_layout_uninit(&layout) }
+        #expect(WidePCMLayout.verdict(codecID: AV_CODEC_ID_PCM_S24LE, layout: &layout) == .notWide)
+    }
+
+    @Test("an unnamed order, a channel no label names, a repeat, 24 channels or a codec that is not PCM is refused")
+    func refused() throws {
+        var unspec = AVChannelLayout()
+        unspec.order = AV_CHANNEL_ORDER_UNSPEC
+        unspec.nb_channels = 12
+        if case .refused(let why) = WidePCMLayout.verdict(codecID: AV_CODEC_ID_PCM_S24LE, layout: &unspec) {
+            #expect(why.contains("Matroska"))
+        } else {
+            Issue.record("an unspecified 12-channel order was not refused")
+        }
+
+        for name in ["22.2", "FL+FR+FC+LFE+BL+BR+SL+SR+TFL+TFR+TBL+BIL", "FL+FR+FC+LFE+BL+BR+SL+SR+TFL+TFR+TBL+TBL",
+                     "FL+FR+FC+LFE+BL+BR+SL+SR+TFL+TFR+TBL+DL"] {
+            var layout = AVChannelLayout()
+            defer { av_channel_layout_uninit(&layout) }
+            if av_channel_layout_from_string(&layout, name) < 0 {
+                // A repeated channel cannot be spelled as a string; build it by hand.
+                try #require(av_channel_layout_custom_init(&layout, 12) >= 0)
+                for (i, c) in [AV_CHAN_FRONT_LEFT, AV_CHAN_FRONT_RIGHT, AV_CHAN_FRONT_CENTER, AV_CHAN_LOW_FREQUENCY,
+                               AV_CHAN_BACK_LEFT, AV_CHAN_BACK_RIGHT, AV_CHAN_SIDE_LEFT, AV_CHAN_SIDE_RIGHT,
+                               AV_CHAN_TOP_FRONT_LEFT, AV_CHAN_TOP_FRONT_RIGHT, AV_CHAN_TOP_BACK_LEFT,
+                               AV_CHAN_TOP_BACK_LEFT].enumerated() { layout.u.map[i].id = c }
+            }
+            if case .refused = WidePCMLayout.verdict(codecID: AV_CODEC_ID_PCM_S24LE, layout: &layout) {} else {
+                Issue.record("\(name) was not refused")
+            }
+        }
+
+        var bed = try Self.layout("7.1.4")
+        defer { av_channel_layout_uninit(&bed) }
+        for codec in [AV_CODEC_ID_FLAC, AV_CODEC_ID_AAC, AV_CODEC_ID_OPUS, AV_CODEC_ID_PCM_ALAW, AV_CODEC_ID_PCM_BLURAY] {
+            if case .refused = WidePCMLayout.verdict(codecID: codec, layout: &bed) {} else {
+                Issue.record("codec \(codec.rawValue) was not refused")
+            }
+        }
+    }
+
+    @Test("a layout that is an Atmos bed speaker for speaker leaves in that bed's order")
+    func matchingBed() throws {
+        for (name, bed) in [("7.1.4", SpatialSpeakerLayout.l714), (Self.shuffled916, .l916), ("5.1.4", .l514)] {
+            var layout = try Self.layout(name)
+            defer { av_channel_layout_uninit(&layout) }
+            #expect(WidePCMLayout.matchingBed(&layout) == bed, "\(name)")
+            var out = AVChannelLayout()
+            defer { av_channel_layout_uninit(&out) }
+            WidePCMLayout.outputLayout(for: &layout, into: &out)
+            #expect(Self.channels(&out) == bed.speakers.map(\.avChannel), "\(name)")
+            let ca = try #require(WidePCMLayout.coreAudioLayout(for: &out))
+            #expect(ca.tag == bed.channelLayoutTag && ca.labels.isEmpty, "\(name)")
+        }
+        // FFmpeg's own 9.1.6 names its extra front pair FLC/FRC, not wides: kept as it is, with labels.
+        var ffmpeg916 = try Self.layout("9.1.6")
+        defer { av_channel_layout_uninit(&ffmpeg916) }
+        #expect(WidePCMLayout.matchingBed(&ffmpeg916) == nil)
+        var out = AVChannelLayout()
+        defer { av_channel_layout_uninit(&out) }
+        WidePCMLayout.outputLayout(for: &ffmpeg916, into: &out)
+        #expect(av_channel_layout_compare(&out, &ffmpeg916) == 0)
+        let ca = try #require(WidePCMLayout.coreAudioLayout(for: &out))
+        #expect(ca.tag == kAudioChannelLayoutTag_UseChannelDescriptions)
+        #expect(ca.labels.count == 16)
+        #expect(ca.labels[6] == kAudioChannelLabel_LeftCenter)
+    }
+
+    // MARK: - Encoder choice
+
+    @Test("a wide PCM source is PCM in either mode, up to 16 channels; shaped to 8 or fewer it is not")
+    func encoderChoice() {
+        for mode in AudioBridgeMode.allCases {
+            #expect(AudioBridge.bridgeEncoder(for: mode, sourceChannels: 12, widePCM: true) == AudioBridge.pcmOutputCodecID)
+            #expect(AudioBridge.bridgeEncoder(for: mode, sourceChannels: 16, widePCM: true) == AudioBridge.pcmOutputCodecID)
+        }
+        #expect(AudioBridge.bridgeEncoder(for: .surroundCompat, sourceChannels: 6, widePCM: true) == AV_CODEC_ID_EAC3)
+        #expect(AudioBridge.bridgeEncoder(for: .lossless, sourceChannels: 8, widePCM: true) == AV_CODEC_ID_FLAC)
+        #expect(AudioBridge.maxEncodedChannels(for: AudioBridge.pcmOutputCodecID) == WidePCMLayout.maxChannels)
+        #expect(AudioBridge.maxEncodedChannels(for: AV_CODEC_ID_FLAC) == 8)
+        #expect(AudioBridge.maxEncodedChannels(for: AV_CODEC_ID_EAC3) == 6)
+    }
+
+    // MARK: - The bridge (AVPlayer route)
+
+    @Test("the bridge delivers every channel bit-exact on its own speaker", arguments: [
+        ("7.1.4", AudioBridgeMode.lossless), ("7.1.4", .surroundCompat), (shuffled916, .lossless), ("9.1.6", .surroundCompat),
+    ])
+    func bridgeKeepsEveryChannel(name: String, mode: AudioBridgeMode) throws {
+        var source = try Self.layout(name)
+        defer { av_channel_layout_uninit(&source) }
+        let sourceChannels = Self.channels(&source)
+        let count = sourceChannels.count
+        try bridge(name, mode: mode) { bridge, packets in
+            #expect(bridge.outputCodecID == AudioBridge.pcmOutputCodecID)
+            let cp = try #require(bridge.encoderCodecpar)
+            #expect(Int(cp.pointee.ch_layout.nb_channels) == count)
+            #expect(cp.pointee.bits_per_coded_sample == 24)
+            #expect(cp.pointee.block_align == Int32(count * 3))
+            #expect(bridge.peakOutputBitRate == Int64(count) * 24 * 48_000)
+            let out = Self.channels(&cp.pointee.ch_layout)
+            #expect(Set(out.map(\.rawValue)) == Set(sourceChannels.map(\.rawValue)))
+            let sourceIndex = out.map { c in sourceChannels.firstIndex(of: c)! }
+
+            var frame = 0
+            var mismatches = 0
+            for packet in packets {
+                let bytes = Int(packet.pointee.size)
+                #expect(bytes % (count * 3) == 0)
+                let data = try #require(packet.pointee.data)
+                for f in 0..<(bytes / (count * 3)) {
+                    for slot in 0..<count {
+                        let o = (f * count + slot) * 3
+                        let v = Int32(data[o]) | Int32(data[o + 1]) << 8 | Int32(Int8(bitPattern: data[o + 2])) << 16
+                        if v != Self.sample(channel: sourceIndex[slot], frame: frame + f) { mismatches += 1 }
+                    }
+                }
+                frame += bytes / (count * 3)
+            }
+            #expect(frame == Self.frames)
+            #expect(mismatches == 0)
+        }
+    }
+
+    /// What AVFoundation reads from the fragmented MP4 movenc writes from the bridge's output, the form
+    /// the HLS segments take.
+    private func readBack(_ name: String) async throws -> (channels: UInt32, tag: AudioChannelLayoutTag, labels: [AudioChannelLabel]) {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("widepcm-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try bridge(name) { bridge, packets in
+            let cp = try #require(bridge.encoderCodecpar)
+            var output: UnsafeMutablePointer<AVFormatContext>?
+            try #require(avformat_alloc_output_context2(&output, nil, "mp4", url.path) >= 0)
+            let context = try #require(output)
+            defer { avformat_free_context(context) }
+            let stream = try #require(avformat_new_stream(context, nil))
+            try #require(avcodec_parameters_copy(stream.pointee.codecpar, cp) >= 0)
+            stream.pointee.time_base = bridge.encoderTimeBase
+            try #require(avio_open(&context.pointee.pb, url.path, AVIO_FLAG_WRITE) >= 0)
+            defer { avio_closep(&context.pointee.pb) }
+            var options: OpaquePointer?
+            av_dict_set(&options, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0)
+            defer { av_dict_free(&options) }
+            try #require(avformat_write_header(context, &options) >= 0)
+            for packet in packets {
+                let copy = try #require(av_packet_clone(packet))
+                var owned: UnsafeMutablePointer<AVPacket>? = copy
+                defer { av_packet_free(&owned) }
+                av_packet_rescale_ts(copy, bridge.encoderTimeBase, stream.pointee.time_base)
+                copy.pointee.stream_index = 0
+                try #require(av_interleaved_write_frame(context, copy) >= 0)
+            }
+            try #require(av_write_trailer(context) >= 0)
+        }
+        let track = try #require(try await AVURLAsset(url: url).loadTracks(withMediaType: .audio).first)
+        let description = try #require(try await track.load(.formatDescriptions).first)
+        let asbd = try #require(CMAudioFormatDescriptionGetStreamBasicDescription(description)).pointee
+        var size = 0
+        let layout = try #require(CMAudioFormatDescriptionGetChannelLayout(description, sizeOut: &size))
+        let offset = try #require(MemoryLayout<AudioChannelLayout>.offset(of: \.mChannelDescriptions))
+        let first = UnsafeRawPointer(layout).advanced(by: offset).assumingMemoryBound(to: AudioChannelDescription.self)
+        let labels = UnsafeBufferPointer(start: first, count: Int(layout.pointee.mNumberChannelDescriptions)).map(\.mChannelLabel)
+        #expect(asbd.mFormatID == kAudioFormatLinearPCM)
+        #expect(asbd.mBitsPerChannel == 24)
+        return (asbd.mChannelsPerFrame, layout.pointee.mChannelLayoutTag, labels)
+    }
+
+    @Test("AVFoundation reads 7.1.4 and 9.1.6 back as CoreAudio's Atmos beds")
+    func avFoundationReadsTheBeds() async throws {
+        let l714 = try await readBack("7.1.4")
+        #expect(l714.channels == 12)
+        #expect(l714.tag == kAudioChannelLayoutTag_Atmos_7_1_4)
+        let l916 = try await readBack(Self.shuffled916)
+        #expect(l916.channels == 16)
+        #expect(l916.tag == kAudioChannelLayoutTag_Atmos_9_1_6)
+    }
+
+    @Test("FFmpeg's 9.1.6, front-of-centre pair and all, reads back with a label per channel")
+    func avFoundationReadsFFmpeg916() async throws {
+        let read = try await readBack("9.1.6")
+        #expect(read.channels == 16)
+        #expect(read.tag == kAudioChannelLayoutTag_UseChannelDescriptions)
+        #expect(read.labels == [kAudioChannelLabel_Left, kAudioChannelLabel_Right, kAudioChannelLabel_Center,
+                                kAudioChannelLabel_LFEScreen, kAudioChannelLabel_RearSurroundLeft,
+                                kAudioChannelLabel_RearSurroundRight, kAudioChannelLabel_LeftCenter,
+                                kAudioChannelLabel_RightCenter, kAudioChannelLabel_LeftSurround,
+                                kAudioChannelLabel_RightSurround, kAudioChannelLabel_VerticalHeightLeft,
+                                kAudioChannelLabel_VerticalHeightRight, kAudioChannelLabel_LeftTopRear,
+                                kAudioChannelLabel_RightTopRear, kAudioChannelLabel_LeftTopMiddle,
+                                kAudioChannelLabel_RightTopMiddle])
+    }
+
+    @Test("if the PCM track cannot be built, the FLAC fallback carries 7.1 of the 9.1.6, wides folded in")
+    func flacFallback() throws {
+        let cp = try Self.codecpar(Self.shuffled916)
+        defer { Self.free(cp) }
+        let source = try Self.packets(channels: 16)
+        defer { Self.freePackets(source) }
+        let bridge = try AudioBridge(srcCodecpar: cp, srcTimeBase: AVRational(num: 1, den: 48_000),
+                                     mode: .lossless, forcedEncoder: AV_CODEC_ID_FLAC)
+        defer { bridge.close() }
+        #expect(bridge.outputCodecID == AV_CODEC_ID_FLAC)
+        #expect(bridge.encoderCodecpar?.pointee.ch_layout.nb_channels == 8)
+        var out: [UnsafeMutablePointer<AVPacket>] = []
+        defer { for p in out { var pp: UnsafeMutablePointer<AVPacket>? = p; trackedPacketFree(&pp) } }
+        for p in source { out.append(contentsOf: try bridge.feed(packet: p)) }
+        out.append(contentsOf: bridge.flush())
+        #expect(!out.isEmpty)
+        #expect(bridge.feedStats.framesDroppedBeforeFIFO == 0)
+    }
+
+    @Test("a refused source plays as stereo, as before: 12 channels with no speaker names, or 22.2")
+    func refusedPlaysStereo() throws {
+        // What a Matroska A_PCM track of 12 channels opens as: a count and no names.
+        try bridge("7.1.4", unnamed: true) { bridge, packets in
+            #expect(bridge.encoderCodecpar?.pointee.ch_layout.nb_channels == 2)
+            #expect(!packets.isEmpty)
+        }
+        try bridge("22.2") { bridge, packets in
+            #expect(bridge.encoderCodecpar?.pointee.ch_layout.nb_channels == 2)
+            #expect(!packets.isEmpty)
+        }
+    }
+
+    // MARK: - Shaping
+
+    @Test("shaping a wide source: dynamics keep the width, a cap of 8 or less folds, binaural renders stereo")
+    func shaping() throws {
+        try bridge("7.1.4", shaping: AudioShaping(compressor: .night)) { bridge, packets in
+            #expect(bridge.outputCodecID == AudioBridge.pcmOutputCodecID)
+            #expect(bridge.encoderCodecpar?.pointee.ch_layout.nb_channels == 12)
+            #expect(!packets.isEmpty)
+        }
+        try bridge("7.1.4", shaping: AudioShaping(maxChannels: 8)) { bridge, _ in
+            #expect(bridge.outputCodecID == AV_CODEC_ID_FLAC)
+            #expect(bridge.encoderCodecpar?.pointee.ch_layout.nb_channels == 8)
+        }
+        try bridge("7.1.4", mode: .surroundCompat, shaping: AudioShaping(maxChannels: 6)) { bridge, _ in
+            #expect(bridge.outputCodecID == AV_CODEC_ID_EAC3)
+            #expect(bridge.encoderCodecpar?.pointee.ch_layout.nb_channels == 6)
+        }
+        try bridge(Self.shuffled916, shaping: AudioShaping(binaural: true)) { bridge, _ in
+            #expect(bridge.encoderCodecpar?.pointee.ch_layout.nb_channels == 2)
+        }
+    }
+
+    @Test("a cap of 8 is a cap for a wide source and nothing for any other")
+    func capOfEight() {
+        let cap = AudioShaping(maxChannels: 8)
+        #expect(!cap.isActive)
+        #expect(!cap.isActive(forSourceChannels: 8))
+        #expect(cap.isActive(forSourceChannels: 12))
+        #expect(cap.outputChannels(forSource: 16) == 8)
+        #expect(AudioShapingState.derive(shaping: cap, pipelineApplies: true) == .applied)
+        #expect(AudioShapingState.derive(shaping: cap, pipelineApplies: false) == .off)
+    }
+
+    @Test("a cap folds the heights into what is left instead of dropping them", arguments: [
+        ("7.1.4", "stereo"), ("7.1.4", "5.1"), ("7.1.4", "7.1"), (shuffled916, "stereo"), (shuffled916, "7.1"),
+    ])
+    func capFoldsHeights(source name: String, target: String) throws {
+        var source = try Self.layout(name)
+        defer { av_channel_layout_uninit(&source) }
+        var bed = AVChannelLayout()
+        defer { av_channel_layout_uninit(&bed) }
+        WidePCMLayout.outputLayout(for: &source, into: &bed)
+        var output = try Self.layout(target)
+        defer { av_channel_layout_uninit(&output) }
+        let matrix = try #require(AudioShapingMatrix.coefficients(input: &bed, output: &output, dialogueGain: 1))
+        let inputs = Self.channels(&bed)
+        for (c, channel) in inputs.enumerated() where channel != AV_CHAN_LOW_FREQUENCY {
+            let reach = (0..<Int(output.nb_channels)).map { matrix[$0 * inputs.count + c] }.reduce(0, +)
+            #expect(reach > 0, "\(name) channel \(c) is dropped from \(target)")
+        }
+    }
+
+    @Test("the shaping graph takes a 12 and a 16 channel bed", arguments: ["7.1.4", shuffled916, "9.1.6"])
+    func shapingGraphTakesTheBed(name: String) throws {
+        var source = try Self.layout(name)
+        defer { av_channel_layout_uninit(&source) }
+        var out = AVChannelLayout()
+        defer { av_channel_layout_uninit(&out) }
+        WidePCMLayout.outputLayout(for: &source, into: &out)
+        let graph = AudioShapingGraph(shaping: AudioShaping(compressor: .night).clamped, sampleRate: 48_000,
+                                      layout: &out, sourceHasCentre: true, outputFormat: AV_SAMPLE_FMT_S32)
+        #expect(graph != nil)
+    }
+}
